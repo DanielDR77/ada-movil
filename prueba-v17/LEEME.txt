@@ -1,0 +1,2 @@
+ADA v17 - SOLO DATOS FICTICIOS. Subir carpeta prueba-v17 completa. No sobrescribir otras versiones. Requiere conexion. Pautas y favoritos locales aislados. Sin dosificacion. Actualizacion manual de lista. No importar copias con datos reales. Pruebas en Supabase pendientes.
+Simulador didactico independiente: casos ficticios predefinidos, sin calculo de dosis personales.
