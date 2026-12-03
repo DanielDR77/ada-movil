@@ -1,0 +1,1 @@
+ADA v18 - prototipo de pruebas. Subir los ocho archivos a prueba-v18. Solo datos ficticios. Pautas compartidas mediante Supabase; simulador didactico independiente. No utilizar para dosificar insulina. Pendiente prueba en navegador y tres cuentas.
