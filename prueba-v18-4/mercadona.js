@@ -54,7 +54,7 @@ function collect(payload,job,products){
   if(Array.isArray(n)){n.forEach(walk);return;}
   if(Array.isArray(n.products))for(const p of n.products){
     const id=String(p.id??''),name=clean(p.display_name);
-    if(!validId(id)||!name)throw Error('Producto sin identificador o nombre en '+job.category);
+    if(!validId(id)||!name){console.warn('Referencia omitida en '+job.category+' | ID: '+JSON.stringify(p.id??null)+' | Nombre: '+JSON.stringify(p.display_name??null));continue;}
     count++;if(!products.has(id))products.set(id,{productId:id,name,category:job.category,brand:clean(p.brand),ean:typeof p.ean==='string'?p.ean:''});
   }
   for(const [key,value] of Object.entries(n))if(key!=='products')walk(value);
