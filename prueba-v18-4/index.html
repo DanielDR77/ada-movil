@@ -67,7 +67,7 @@ function applyMercadona(raw,origin,save=false){
 }
 async function refreshMercadona(manual=false){
  if(merBusy)return;
- try{const response=await fetch('./mercadona-catalog.json',{cache:'no-store'});if(!response.ok)throw Error('Archivo publicado no disponible');const raw=await response.json();if(raw.products?.length&&(!mercadonaSnapshot.fetchedAt||Date.parse(raw.fetchedAt)>=Date.parse(mercadonaSnapshot.fetchedAt)))applyMercadona(raw,'Listado publicado');else mercadonaStatus(raw.products?.length?'Se conserva el listado más reciente':'Aún no existe una descarga publicada');}
+ try{const response=await fetch('https://raw.githubusercontent.com/DanielDR77/ada-movil/main/prueba-v18-4/mercadona-catalog.json',{cache:'no-store'});if(!response.ok)throw Error('Archivo publicado no disponible');const raw=await response.json();if(raw.products?.length&&(!mercadonaSnapshot.fetchedAt||Date.parse(raw.fetchedAt)>=Date.parse(mercadonaSnapshot.fetchedAt)))applyMercadona(raw,'Listado publicado');else mercadonaStatus(raw.products?.length?'Se conserva el listado más reciente':'Aún no existe una descarga publicada');}
  catch(e){mercadonaStatus(manual?'No se pudo consultar la publicación; se conserva el listado anterior':'Sin listado publicado disponible');}
 }
 async function downloadMercadona(){
