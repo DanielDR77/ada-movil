@@ -9,80 +9,150 @@ permissions:
 jobs:
   prueba:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
 
     steps:
-      - name: Instalar lector de etiquetas
+      - name: Instalar lector mejorado
         run: |
           sudo apt-get update
-          sudo apt-get install -y tesseract-ocr tesseract-ocr-spa
+          sudo apt-get install -y tesseract-ocr tesseract-ocr-spa python3-pil
 
-      - name: Comprobar etiquetas de productos
+      - name: Analizar tablas nutricionales
         run: |
-          python3 - <<'PY'
+          /usr/bin/python3 - <<'PY'
           import json, urllib.request, subprocess
-          import tempfile, os, unicodedata
+          import os, csv, io, unicodedata
           from urllib.parse import urlsplit
+          from PIL import Image, ImageOps
 
-          productos = ["12586", "18766"]
+          os.makedirs("etiquetas-prueba", exist_ok=True)
+
+          def normal(texto):
+              return unicodedata.normalize("NFKD", texto.lower())
+
+          def ocr(ruta, modo, formato=""):
+              comando = [
+                  "tesseract", ruta, "stdout",
+                  "-l", "spa+eng",
+                  "--psm", str(modo),
+                  "-c", "preserve_interword_spaces=1"
+              ]
+              if formato:
+                  comando.append(formato)
+              return subprocess.run(
+                  comando, capture_output=True,
+                  text=True, timeout=100, check=True
+              ).stdout
+
+          def ampliar(imagen, altura):
+              imagen = ImageOps.autocontrast(imagen.convert("L"))
+              factor = min(3, max(1, 55 / max(altura, 1)))
+              return imagen.resize(
+                  (round(imagen.width * factor),
+                   round(imagen.height * factor)),
+                  Image.Resampling.LANCZOS
+              )
 
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as informe:
-              for producto in productos:
+              for producto in ["12586", "18766"]:
                   try:
                       url = f"https://tienda.mercadona.es/api/products/{producto}/"
                       with urllib.request.urlopen(url, timeout=30) as r:
                           datos = json.load(r)
 
-                      nombre = datos.get("display_name", producto)
-                      informe.write(f"\n## {nombre}\n")
-                      informe.write(f"Fuente: {url}\n\n")
+                      informe.write("\n## " + datos.get("display_name", producto) + "\n")
+                      informe.write(f"\nFuente: {url}\n")
                       encontrado = False
 
-                      for foto in datos.get("photos", [])[:6]:
+                      for numero, foto in enumerate(datos.get("photos", [])[:6]):
                           enlace = foto.get("zoom", "")
                           u = urlsplit(enlace)
                           if u.scheme != "https" or u.hostname != "prod-mercadona.imgix.net":
                               continue
 
                           try:
-                              with tempfile.NamedTemporaryFile(suffix=".jpg") as imagen:
-                                  with urllib.request.urlopen(enlace, timeout=30) as r:
-                                      imagen.write(r.read(25000000))
-                                  imagen.flush()
+                              ruta = f"/tmp/{producto}_{numero}.jpg"
+                              with urllib.request.urlopen(enlace, timeout=30) as r:
+                                  contenido = r.read(25000001)
+                              if len(contenido) > 25000000:
+                                  continue
+                              with open(ruta, "wb") as f:
+                                  f.write(contenido)
 
-                                  for modo in ("6", "11"):
-                                      resultado = subprocess.run(
-                                          ["tesseract", imagen.name, "stdout",
-                                           "-l", "spa+eng", "--psm", modo],
-                                          capture_output=True, text=True, timeout=90
-                                      )
-                                      lineas = resultado.stdout.splitlines()
+                              imagen = Image.open(ruta)
+                              ancho, alto = imagen.size
 
-                                      for i, linea in enumerate(lineas):
-                                          normal = unicodedata.normalize(
-                                              "NFKD", linea.lower()
-                                          )
-                                          if any(p in normal for p in (
-                                              "hidrato", "carbohydrate", "carbohidrato"
-                                          )):
-                                              encontrado = True
-                                              evidencia = "\n".join(
-                                                  lineas[max(0, i-2):i+5]
-                                              )
-                                              informe.write(f"\n[Imagen original]({enlace})\n\n")
-                                              informe.write("```text\n" + evidencia.replace("`", "") + "\n```\n")
-                                              break
-                                      else:
+                              for modo in (11, 6):
+                                  tabla = ocr(ruta, modo, "tsv")
+                                  filas = csv.DictReader(
+                                      io.StringIO(tabla), delimiter="\t"
+                                  )
+
+                                  for palabra in filas:
+                                      texto = palabra.get("text", "")
+                                      if "hidrato" not in normal(texto):
                                           continue
+
+                                      x = int(palabra["left"])
+                                      y = int(palabra["top"])
+                                      h = int(palabra["height"])
+
+                                      if h < 1:
+                                          continue
+
+                                      izquierda = max(0, x - 3*h)
+                                      superior = max(0, y - 18*h)
+                                      inferior = min(alto, y + 10*h)
+
+                                      recorte = ampliar(imagen.crop((
+                                          izquierda, superior,
+                                          ancho, inferior
+                                      )), h)
+
+                                      archivo = f"etiquetas-prueba/{producto}_tabla.png"
+                                      recorte.save(archivo)
+
+                                      fila = ampliar(imagen.crop((
+                                          izquierda, max(0, y-h),
+                                          ancho, min(alto, y+2*h)
+                                      )), h)
+
+                                      archivo_fila = f"etiquetas-prueba/{producto}_HC.png"
+                                      fila.save(archivo_fila)
+
+                                      informe.write(f"\n[Imagen original]({enlace})\n")
+
+                                      for lectura in (6, 4):
+                                          resultado = ocr(archivo, lectura)
+                                          informe.write(f"\n### Lectura de tabla {lectura}\n")
+                                          informe.write("```text\n" + resultado.replace("`", "") + "\n```\n")
+
+                                      resultado = ocr(archivo_fila, 7)
+                                      informe.write("\n### Fila de hidratos de carbono ampliada\n")
+                                      informe.write("```text\n" + resultado.replace("`", "") + "\n```\n")
+
+                                      encontrado = True
                                       break
-                          except Exception:
-                              informe.write("\nImagen no procesada.\n")
+
+                                  if encontrado:
+                                      break
+                              if encontrado:
+                                  break
+
+                          except Exception as e:
+                              informe.write(f"\nImagen no procesada: {type(e).__name__}\n")
 
                       if not encontrado:
-                          informe.write("\nHC no identificados automáticamente.\n")
+                          informe.write("\nNo se ha localizado la tabla nutricional.\n")
 
                       informe.write("\n**Pendiente de verificación.**\n")
 
-                  except Exception:
-                      informe.write(f"\nError al consultar el producto {producto}.\n")
+                  except Exception as e:
+                      informe.write(f"\nError en producto {producto}: {type(e).__name__}\n")
           PY
+
+      - name: Guardar imágenes de las etiquetas
+        uses: actions/upload-artifact@v4
+        with:
+          name: Etiquetas-nutricionales-prueba
+          path: etiquetas-prueba/
