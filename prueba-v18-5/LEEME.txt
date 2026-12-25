@@ -1,0 +1,21 @@
+ADA v18.5 — PRUEBA DE FICHAS NUTRICIONALES MERCADONA
+
+No utilizar para determinar ni administrar dosis de insulina. Se conservan las funciones de simulación ficticia de la versión anterior.
+
+Instalación de prueba:
+1. Crear la carpeta prueba-v18-5 en el repositorio, sin borrar ni sobrescribir las anteriores.
+2. Descomprimir el ZIP y subir todos los archivos del interior de prueba-v18-5 a esa carpeta. Incluye las imágenes JPEG (son copias reducidas de las fotos de la prueba).
+3. Esperar a que GitHub Pages publique la carpeta. Abrir https://danieldr77.github.io/ada-movil/prueba-v18-5/
+4. Entrar en Alimentos y buscar 99% cacao negro Hacendado. Debe aparecer “Ver ficha nutricional de prueba”. La ficha abre otra página de solo consulta. Comprueba la foto y los valores impresos. Probar también el buscador de Nueva comida, el filtro y la página Actualizar.
+5. La base incluida contiene las 3069 referencias de Mercadona de la copia del repositorio. La app sigue consultando el archivo central de prueba-v18-4. El flujo de actualización que consta en el ZIP del repositorio es manual. No instalar otro actualizador ni modificar los workflows para esta prueba.
+
+Datos nutricionales:
+- 50 referencias examinadas (41 imágenes y 9 sin imagen); 23 coincidencias numéricas sin conflicto, 3 lecturas con discrepancia que contienen la cifra visual, 3 incorrectas, 12 sin candidato utilizable o ambiguas y 9 sin imagen. Las coincidencias no son una validación de los datos.
+- Se muestran el texto transcrito de la etiqueta, las columnas de porción cuando están impresas, la foto, las cifras OCR y enlaces de procedencia. No se deduce una porción del peso neto. Foto con identidad dudosa: ID 3724.
+- Asociación de fichas de consulta por identificador y nombre exacto; si existe EAN en ambos se exige que coincida. El catálogo no aporta EAN para estas 50 referencias; se muestra el EAN de la ficha de prueba, sin cambiar el alimento ni su valor clínico.
+- Ninguna transcripción ni cifra OCR se copia a foods.json, a los valores usados en cálculos, a localStorage ni a Supabase. Se conserva la anotación manual previa exclusivamente para pruebas. Los productos sin datos comprobados continúan bloqueados en el selector de alimentos.
+- Todos los estados locales de v18.5 son independientes de las versiones anteriores. No importa automáticamente comidas ni favoritos locales. La conexión Supabase previa permanece, usa únicamente cuentas y datos ficticios; no es una base remota independiente.
+
+No se han modificado los archivos de otras versiones. La descarga de nuevas referencias no actualiza automáticamente las fichas nutricionales del lote: será una fase posterior, con revisión de los resultados.
+
+Pruebas realizadas: sintaxis JS; carga del catálogo incluido cuando falla la descarga remota; 3688 referencias totales; 50 enlaces de consulta; búsqueda EAN; rechazo de nombre/EAN discordante; 50 HC/porciones nulos y bloqueados en la base de prueba; renderizado con DOM simulado; 41 JPEG verificados. No se ha podido abrir el navegador local (ejecutable no disponible); queda pendiente probar en GitHub Pages.
