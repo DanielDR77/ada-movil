@@ -1,0 +1,211 @@
+name: ADA - Prueba nutricional 50 productos
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  nutricion:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Instalar OCR
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y tesseract-ocr tesseract-ocr-spa python3-pil
+      - name: Leer etiquetas
+        run: |
+          /usr/bin/python3 - <<'PY'
+          import csv, hashlib, io, json, os, random, re, subprocess, time, unicodedata
+          from datetime import datetime, timezone
+          from pathlib import Path
+          from urllib.error import HTTPError
+          from urllib.parse import urlsplit
+          from urllib.request import urlopen
+          from PIL import Image, ImageOps
+
+          OUT = Path("nutricion-50")
+          OUT.mkdir(exist_ok=True)
+          LANG = os.environ.get("ADA_OCR_LANG", "spa+eng")
+          BASE = "https://tienda.mercadona.es/api/products/"
+          def now():
+              return datetime.now(timezone.utc).isoformat()
+          def norm(s):
+              return "".join(c for c in unicodedata.normalize("NFKD", s.lower())
+                             if not unicodedata.combining(c))
+          def fetch(url, hosts, limit):
+              u = urlsplit(url)
+              if u.scheme != "https" or u.hostname not in hosts or u.username:
+                  raise ValueError("Origen no admitido")
+              time.sleep(1)
+              with urlopen(url, timeout=30) as r:
+                  if urlsplit(r.geturl()).hostname not in hosts:
+                      raise ValueError("Redireccion no admitida")
+                  data = r.read(limit+1)
+              if len(data)>limit:
+                  raise ValueError("Archivo demasiado grande")
+              return data
+          def ocr(im, psm, tsv=False):
+              image = OUT / "_ocr.png"
+              im.save(image)
+              cmd = ["tesseract", str(image), "stdout", "-l", LANG,
+                     "--psm", str(psm), "-c", "preserve_interword_spaces=1"]
+              if tsv:
+                  cmd.append("tsv")
+              return subprocess.run(cmd, check=True, capture_output=True,
+                                    text=True, timeout=75).stdout
+          def sample(products, n=50):
+              valid={str(p.get("productId")):p for p in products
+                     if re.fullmatch(r"[0-9]{1,15}",str(p.get("productId","")))}
+              chosen=[valid[x] for x in ("12586","18766") if x in valid]
+              used={str(p["productId"]) for p in chosen}
+              groups={}
+              rng=random.Random(42)
+              for pid,p in valid.items():
+                  if pid not in used:
+                      groups.setdefault(p.get("category","").split(" / ")[0],[]).append(p)
+              for group in groups.values():
+                  rng.shuffle(group)
+              while len(chosen)<n and any(groups.values()):
+                  for key in sorted(groups):
+                      if groups[key] and len(chosen)<n:
+                          chosen.append(groups[key].pop())
+              return chosen
+          def inspect(im, pid, num):
+              im=ImageOps.autocontrast(im.convert("L"))
+              for mode in (11,6,3):
+                  words=csv.DictReader(io.StringIO(ocr(im, mode, True)),delimiter="\t")
+                  for w in words:
+                      if "hidrato" not in norm(w.get("text") or ""):
+                          continue
+                      x,y,h=[int(w[k]) for k in ("left","top","height")]
+                      if h<1:
+                          continue
+                      a=max(0,x-3*h)
+                      table=im.crop((a,max(0,y-23*h),im.width,min(im.height,y+12*h)))
+                      row=im.crop((a,max(0,y-h),im.width,min(im.height,y+2*h)))
+                      factor=min(3,max(1,55/max(h,1)))
+                      def scaled(i):
+                          return i.resize((round(i.width*factor),round(i.height*factor)),
+                                          Image.Resampling.LANCZOS)
+                      table,row=scaled(table),scaled(row)
+                      tp=OUT/f"{pid}_{num}_tabla.png"
+                      rp=OUT/f"{pid}_{num}_HC.png"
+                      table.save(tp)
+                      row.save(rp)
+                      reads=[ocr(table,6),ocr(table,4),ocr(row,7),
+                             ocr(ImageOps.invert(row),7)]
+                      return tp.name,rp.name,reads
+              return None
+
+          def candidates(reads):
+              # Detect only explicit numerical strings with g. Never repair OCR guesses.
+              matches=[]
+              pat=r"hidratos?\s*(?:de\s*)?carbono\s*[:| ]*([0-9]{1,3}(?:[.,][0-9]+)?)\s*g\b"
+              for i,reading in enumerate(reads):
+                  for m in re.finditer(pat,norm(reading)):
+                      v=float(m.group(1).replace(",","."))
+                      if 0<=v<=100:
+                          matches.append({"reading":i+1,"grams":v})
+              headers=sorted(set(h.replace(" ","") for read in reads[:2]
+                                 for h in re.findall(r"(?<![0-9])100\s*(?:g|ml)\b",norm(read))))
+              return matches,headers
+
+          def main():
+              cat=json.loads(Path("prueba-v18-4/mercadona-catalog.json").read_text())
+              if cat.get("schema")!="ada-mercadona-catalog-v1" or not cat.get("products"):
+                  raise ValueError("Catalogo vacio o incompatible")
+              selected=sample(cat["products"])
+              report={"schema":"ada-mercadona-nutrition-review-v1","createdAt":now(),
+                      "catalogueFetchedAt":cat.get("fetchedAt"),
+                      "requested":50,"selected":len(selected),
+                      "records":[],"stopped":None}
+              path=OUT/"mercadona-nutricion-candidatos.json"
+              def save():
+                  path.write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding="utf-8")
+              save()
+              deadline=time.monotonic()+75*60
+              for i,p in enumerate(selected,1):
+                  if time.monotonic()>deadline:
+                      report["stopped"]="Tiempo de prueba agotado. Se conserva el avance."
+                      save()
+                      break
+                  pid=str(p["productId"])
+                  rec={"productId":pid,"name":p["name"],"ean":p.get("ean",""),
+                       "category":p.get("category"),"source":BASE+pid+"/",
+                       "checkedAt":now(),"status":"pending",
+                       "hc100":None,"portionWeight":None,"portionHC":None,
+                       "candidateValues":[],"basisEvidence":[],"evidence":[],"imageErrors":[]}
+                  report["records"].append(rec)
+                  print(f"{i}/{len(selected)}  {pid}",flush=True)
+                  try:
+                      d=json.loads(fetch(rec["source"],{"tienda.mercadona.es"},3000000))
+                      if str(d.get("id")) != pid:
+                          raise ValueError("Identidad del producto no coincidente")
+                      rec["officialName"]=d.get("display_name")
+                      rec["officialEan"]=d.get("ean","")
+                      photos=d.get("photos",[])
+                      # Try rear/label product photos first.
+                      photos=sorted(photos,key=lambda ph: str(ph.get("perspective"))!="9")
+                      for j,ph in enumerate(photos[:5],1):
+                          if time.monotonic()>deadline:
+                              break
+                          url=ph.get("zoom") or ph.get("regular") or ""
+                          if urlsplit(url).hostname!="prod-mercadona.imgix.net":
+                              continue
+                          try:
+                              raw=fetch(url,{"prod-mercadona.imgix.net"},25000000)
+                              with Image.open(io.BytesIO(raw)) as im:
+                                  if im.width*im.height>20000000:
+                                      raise ValueError("Imagen demasiado grande")
+                                  result=inspect(im,pid,j)
+                              if result:
+                                  tp,rp,reads=result
+                                  values,headers=candidates(reads)
+                                  rec["candidateValues"].extend(values)
+                                  rec["basisEvidence"]=sorted(set(rec["basisEvidence"]+headers))
+                                  rec["evidence"].append({"imageUrl":url,"sha256":hashlib.sha256(raw).hexdigest(),
+                                      "tableImage":tp,"rowImage":rp,"ocr":reads})
+                                  rec["status"]="review_required"
+                                  break
+                          except HTTPError as e:
+                              if e.code in (403,429):
+                                  raise
+                              rec["imageErrors"].append({"photo":j,"error":"HTTP "+str(e.code)})
+                              continue
+                          except Exception as e:
+                              rec["imageErrors"].append({"photo":j,"error":type(e).__name__})
+                              continue
+                      if not rec["evidence"]:
+                          rec["status"]="no_readable_label"
+                  except HTTPError as e:
+                      rec["status"]="source_error"
+                      rec["error"]="HTTP "+str(e.code)
+                      if e.code in (403,429):
+                          report["stopped"]="Acceso limitado por origen; no se reintenta."
+                          save()
+                          break
+                  except Exception as e:
+                      rec["status"]="source_error"
+                      rec["error"]=type(e).__name__
+                  save()
+              (OUT/"_ocr.png").unlink(missing_ok=True)
+              records=report["records"]
+              with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as summary:
+                  summary.write("# Prueba nutricional Mercadona\n")
+                  summary.write(f"Referencias procesadas: **{len(records)} / {len(selected)}**\n\n")
+                  summary.write(f"Etiquetas localizadas: **{sum(bool(r['evidence']) for r in records)}**\n\n")
+                  summary.write(f"Con candidatos numericos: **{sum(bool(r['candidateValues']) for r in records)}**\n\n")
+                  summary.write("**Todos pendientes de revision. Ningun dato habilitado para calculos.**\n")
+                  if report["stopped"]:
+                      summary.write("\n"+report["stopped"]+"\n")
+
+          if __name__=="__main__":
+              main()
+          PY
+      - name: Descargar resultados de prueba
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ADA-nutricion-Mercadona-50
+          path: nutricion-50/
