@@ -1,0 +1,686 @@
+name: ADA - Lectura nutricional por lotes V3 (prueba)
+on:
+  workflow_dispatch:
+    inputs:
+      lote:
+        description: 'Numero de lote (1-31). Continuar por 3'
+        required: true
+        default: '3'
+        type: string
+      desplazamiento:
+        description: 'Dejar 0 salvo continuacion de un lote incompleto'
+        required: true
+        default: '0'
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: ada-mercadona-nutricion-lotes
+  cancel-in-progress: false
+jobs:
+  nutricion:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Instalar OCR
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y tesseract-ocr tesseract-ocr-spa tesseract-ocr-eng python3-pil python3-numpy python3-scipy
+      - name: Leer etiquetas del lote
+        env:
+          ADA_BATCH: ${{ inputs.lote }}
+          ADA_OFFSET: ${{ inputs.desplazamiento }}
+        run: |
+          /usr/bin/python3 - <<'PY'
+          """ADA: a frozen catalogue batch for OCR review; no nutrition value is accepted."""
+          import csv, hashlib, io, json, os, re, shutil, subprocess, tempfile, time, unicodedata
+          from datetime import datetime, timezone
+          from decimal import Decimal
+          from pathlib import Path
+          from urllib.error import HTTPError
+          from urllib.parse import urlsplit
+          from urllib.request import urlopen
+          from PIL import Image, ImageOps, ImageStat
+
+          SRC=Path(os.environ.get("ADA_INPUT","nutrition-work"))
+          OUT=Path(os.environ.get("ADA_OUTPUT","nutrition-batch"))
+          SRC.mkdir(exist_ok=True,parents=True)
+          OUT.mkdir(exist_ok=True,parents=True)
+          ENV={**os.environ,"OMP_THREAD_LIMIT":"1"}
+          LANG=os.environ.get("ADA_OCR_LANG","spa+eng")
+          BASE="https://tienda.mercadona.es/api/products/"
+          CATALOG=Path("prueba-v18-5/mercadona-catalog.json")
+          EXPECTED_SHA="52b3184167e107726e779cea9329cbd1e52dc95cc4d7159061bf17abf579e8e5"
+          EXCLUDED=set(["12586", "18766", "4957", "29624", "21896", "5220", "52419", "22444", "28432", "22801", "3724", "14713", "50968", "12821", "17647", "69386", "23050", "27548", "84706", "26116", "21378", "21772", "11551", "21696", "33581", "35652", "12126", "9242", "67125", "13634", "3400", "14242", "51228", "61215", "18055", "3269", "23049", "87302", "14431", "63613", "35466", "17773", "4040", "27426", "34193", "6245", "12421", "9407", "66413", "10005"])
+          BATCH_SIZE=100
+
+          def fetch(url, hosts, limit):
+              u = urlsplit(url)
+              if u.scheme != "https" or u.hostname not in hosts or u.username:
+                  raise ValueError("Origen no admitido")
+              time.sleep(2)
+              with urlopen(url, timeout=30) as r:
+                  if urlsplit(r.geturl()).hostname not in hosts:
+                      raise ValueError("Redireccion no admitida")
+                  data = r.read(limit+1)
+              if len(data)>limit:
+                  raise ValueError("Archivo demasiado grande")
+              return data
+          def ocr_first(im, psm, tsv=False):
+              image = SRC / "_ocr.png"
+              im.save(image)
+              cmd = ["tesseract", str(image), "stdout", "-l", LANG,
+                     "--psm", str(psm), "-c", "preserve_interword_spaces=1"]
+              if tsv:
+                  cmd.append("tsv")
+              return subprocess.run(cmd, check=True, capture_output=True,
+                                    text=True, env=ENV, timeout=45).stdout
+
+          """Experimental, non-clinical OCR audit. Never infer missing units/decimals."""
+          import csv, io, os, re, subprocess, tempfile, unicodedata, collections
+          from pathlib import Path
+          from PIL import Image, ImageOps
+          import numpy as np
+          from scipy import ndimage
+
+          def normal(s):
+              return ''.join(c for c in unicodedata.normalize('NFKD',s.lower()) if not unicodedata.combining(c))
+
+          def read_ocr(img, mode, whitelist=None, tsv=True):
+              with tempfile.TemporaryDirectory() as td:
+                  p=Path(td)/'source.png'
+                  img.save(p)
+                  cmd=['tesseract',str(p),'stdout','-l','eng','--psm',str(mode),'-c','preserve_interword_spaces=1']
+                  if whitelist: cmd+=['-c','tessedit_char_whitelist='+whitelist]
+                  if tsv: cmd.append('tsv')
+                  s=subprocess.run(cmd,capture_output=True,text=True,check=True,timeout=25,env={**os.environ,'OMP_THREAD_LIMIT':'1'}).stdout
+                  if not tsv:return s.strip()
+                  rows=[]
+                  for w in csv.DictReader(io.StringIO(s),delimiter='\t'):
+                      if w.get('level')!='5' or not w.get('text','').strip():continue
+                      x,y,width,height=(int(w[k]) for k in ('left','top','width','height'))
+                      rows.append(dict(text=w['text'],x=x,y=y,w=width,h=height,confidence=float(w['conf'])))
+                  return rows
+
+          def resize_h(im,h):
+              return im.resize((max(1,round(im.width*h/im.height)),h),Image.Resampling.LANCZOS)
+          def anchor(words):
+              # The phrase, including common two-line tables. Require "hidratos"; 
+              # the partial phrase stays explicitly tentative.
+              cands=[]
+              for w in words:
+                  s=normal(w['text'])
+                  if not re.search(r'hidr[a-z]{2,6}',s):continue
+                  if 'carb' in s:
+                      cands.append((2,w,w)); continue
+                  for v in words:
+                      if v is w:continue
+                      if 'carb' in normal(v['text']) and (
+                         (v['x']>=w['x'] and abs(v['y']-w['y'])<max(v['h'],w['h'])*.8 and v['x']-w['x']<w['h']*15) or
+                         (abs(v['x']-w['x'])<w['h']*3 and w['y']<=v['y']<=w['y']+w['h']*2.0)):
+                          cands.append((2,w,v))
+                  if w['confidence']>=20 or 'hidratosde' in s:
+                      cands.append((1,w,w))
+              return max(cands,key=lambda t:(t[0],t[1]['confidence']+t[2]['confidence']),default=None)
+
+          def parse_exact(s, unit_required=True):
+              # Only accept a literal numeric OCR string. Never add a decimal or remove a qualifier.
+              # No ambiguous g/q/9 conversion.
+              s=s.strip().replace(' ','').replace('\n','')
+              m=re.fullmatch(r'(<|>)?((?:0|[1-9][0-9]{0,2})(?:[,.][0-9]{1,3})?)(g)?',s,re.I)
+              if not m or unit_required and not m[3]:return None
+              n=float(m[2].replace(',','.'))
+              return (m[1] or '',n) if 0<=n<=100 else None
+
+          def preprocess(im, polarity):
+              im=ImageOps.autocontrast(im.convert('L'))
+              return ImageOps.invert(im) if polarity=='negative' else im
+
+          def cleaned_cell(cell):
+              # Extract ink-connected components and remove the table lines. The comma is
+              # kept as a small interior component; no digit or punctuation is invented.
+              a=np.asarray(ImageOps.autocontrast(cell.convert("L")))
+              if np.median(a)<127:a=255-a
+              fg=a<150
+              lab,n=ndimage.label(fg)
+              objs=ndimage.find_objects(lab)
+              h,w=a.shape
+              valid=[]
+              for j,obj in enumerate(objs,1):
+                  if obj is None:continue
+                  yy,xx=obj; hh=yy.stop-yy.start;ww=xx.stop-xx.start
+                  if hh<2 or ww<1 or hh>h*.94 or ww>w*.80:continue
+                  if hh>h*.50 and ww<max(2,h*.07):continue
+                  if ww>h*.85 and hh<h*.13:continue
+                  if yy.start==0 or yy.stop==h or xx.start==0 or xx.stop==w:continue
+                  valid.append((j,yy,xx,hh,ww))
+              digits=[o for o in valid if o[3]>=h*.29 and o[4]>=h*.10]
+              if not digits:return None
+              # Keep components near the digit baseline, including punctuation below it.
+              ymin=min(o[1].start for o in digits);ymax=max(o[1].stop for o in digits)
+              xmin=min(o[2].start for o in digits);xmax=max(o[2].stop for o in digits)
+              valid=[o for o in valid if o[2].start>=xmin-h*.18 and o[2].stop<=xmax+h*.18 and o[1].start>=ymin-h*.1 and o[1].stop<=ymax+h*.22]
+              if not valid:return None
+              keep=np.isin(lab,[o[0] for o in valid])
+              out=np.full(a.shape,255,dtype=np.uint8);out[keep]=a[keep]
+              bbox=Image.fromarray(255-out).getbbox()
+              if not bbox:return None
+              cleaned=Image.fromarray(out).crop(bbox)
+              return ImageOps.expand(resize_h(cleaned,90),border=22,fill=255)
+
+          def glyph_read(cell):
+              if cell is None:return None
+              a=np.asarray(cell)
+              lab,n=ndimage.label(a<150)
+              objs=[]
+              for o in ndimage.find_objects(lab):
+                  if o is None:continue
+                  y,x=o
+                  if (y.stop-y.start)*(x.stop-x.start)<16:continue
+                  objs.append((x.start,y.start,x.stop,y.stop))
+              objs.sort()
+              if not 2<=len(objs)<=8:return None
+              height=max(y1-y0 for x0,y0,x1,y1 in objs)
+              base=max(y1 for x0,y0,x1,y1 in objs[:-1])
+              raw=[]
+              for j,(x0,y0,x1,y1) in enumerate(objs):
+                  w=x1-x0;h=y1-y0
+                  if j>0 and j<len(objs)-1 and h<height*.46 and w<height*.40 and y1>=base-height*.18:
+                      # Visible low punctuation between glyphs: distinguish punctuation
+                      # existence from its exact comma/dot form; both are decimal marks.
+                      raw.append('.');continue
+                  glyph=cell.crop((x0,y0,x1,y1))
+                  glyph=ImageOps.expand(resize_h(glyph,60),border=18,fill=255)
+                  try:
+                      if j==len(objs)-1:
+                          out=read_ocr(glyph,10,None,False)
+                      else:
+                          out=read_ocr(glyph,10,'0123456789<>',False)
+                  except (subprocess.SubprocessError,OSError):return None
+                  if not re.fullmatch(r"[gG]" if j==len(objs)-1 else r"[0-9<>]",out):
+                      raw.append("?")
+                  else:raw.append(out)
+              return "".join(raw)
+
+          def inspect_row(im):
+              # Preserve the full strip; try several vertical bands to remove adjacent rows.
+              im=im.convert('L')
+              h=im.height
+              found=[]
+              # Original row images are centered on the identified nutrient word.
+              for name,y0,y1,polarity,mode in [('mid',.25,.78,'positive',6),('tight',.30,.72,'positive',6),('wide',.15,.88,'positive',6),('sparse',.21,.72,'positive',11),('whole',.10,.98,'positive',6)]:
+                  top=int(h*y0); bot=max(top+1,int(h*y1))
+                  band=resize_h(preprocess(im.crop((0,top,im.width,bot)),polarity),85)
+                  # Limit enormous aspect ratios without shrinking the text vertically.
+                  if band.width>7500:band=band.crop((0,0,7500,band.height))
+                  try: words=read_ocr(band,mode)
+                  except (subprocess.SubprocessError,OSError):continue
+                  a=anchor(words)
+                  if not a:continue
+                  strength,start,end=a
+                  # The intended value is right of the textual label, and aligned with it.
+                  # For split lines, anchor at the start; do not move down to sugar row.
+                  height=max(12,min(75,start['h']))
+                  x0=max(start['x']+start['w'],end['x']+end['w'])
+                  ymid=start['y']+start['h']/2
+                  eligible=[w for w in words if w['x']>=x0-4 and abs(w['y']+w['h']/2-ymid)<max(height*.67,17)
+                            and (re.search(r'[0-9]',w['text']) or re.fullmatch(r'[AOolIqGg.,<>|()\[\]1-9]{2,12}',w['text'])) and len(w['text'])<=15]
+                  eligible.sort(key=lambda w:w['x'])
+                  if not eligible:continue
+                  w=eligible[0]
+                  if w['x']-x0>height*17:continue
+                  right=w['x']+w['w']
+                  left=w['x']
+                  # If Tesseract separated the unit or decimal, retain the actual pixels.
+                  for v in sorted(words,key=lambda x:x['x']):
+                      if right<=v['x']<=right+height*.45 and abs(v['y']+v['h']/2-ymid)<height*.65 and re.fullmatch(r'[gGq9.,0-9]{1,4}',v['text']):
+                          right=v['x']+v['w']
+                  # Do not let a neighboring column bleed into the crop.
+                  rect=(max(0,left-round(height*.40)),max(0,round(ymid-height*.72)),min(band.width,right+round(height*.30)),min(band.height,round(ymid+height*.80)))
+                  if rect[2]<=rect[0] or rect[3]<=rect[1]:continue
+                  rawcell=band.crop(rect)
+                  cleaned=cleaned_cell(rawcell)
+                  cell=rawcell
+                  # both black and white label conventions
+                  hist=cell.histogram()
+                  if sum(hist[:128])>sum(hist[128:]):cell=ImageOps.invert(cell)
+                  cell=resize_h(ImageOps.autocontrast(cell),110)
+                  cell=ImageOps.expand(cell,border=20,fill=255)
+                  reads=[]
+                  for variant in [cell,cell.point(lambda a:255 if a>155 else 0),cleaned]:
+                      if variant is None:continue
+                      try: raw=read_ocr(variant,7,'0123456789,.<>gG',False)
+                      except (subprocess.SubprocessError,OSError):continue
+                      val=parse_exact(raw)
+                      reads.append(dict(raw=raw,value=list(val) if val else None))
+                  graw=glyph_read(cleaned)
+                  gval=parse_exact(graw) if graw else None
+                  reads.append(dict(raw=graw,value=list(gval) if gval else None,method="glyphs"))
+                  direct=parse_exact(w['text'])
+                  found.append(dict(variant=name,anchorStrength=strength,anchor=[start['text'],end['text']],token=w['text'],direct=list(direct) if direct else None,reads=reads,rect=list(rect),bandPixels=[band.width,band.height],verticalRange=[float(y0),float(y1)],visibleNumericTokens=[{"text":v["text"],"x":v["x"],"y":v["y"],"width":v["w"]} for v in eligible[:6]]))
+              return found
+
+          def decide(reads):
+              # Consensus across preprocessing variants, not independent validation.
+              counts=collections.Counter()
+              for r in reads:
+                  if r['anchorStrength']<1:continue
+                  votes={tuple(x['value']) for x in r['reads'] if x['value'] is not None}
+                  if r['direct'] is not None:votes.add(tuple(r['direct']))
+                  for v in votes:counts[v]+=1
+              if not counts:return None,'no_candidate',[]
+              ordered=counts.most_common()
+              # Do not automatically choose between disagreement, even 10x differences.
+              if len(ordered)>1:return None,'conflict',[(list(v),n) for v,n in ordered]
+              v,n=ordered[0]
+              full=any(r['anchorStrength']==2 and (r['direct']==list(v) or any(t['value']==list(v) for t in r['reads'])) for r in reads)
+              return (list(v),'candidate',[(list(v),n)]) if n>=2 and full else (None,'weak',[(list(v),n)])
+
+          def audit_row(img):
+              reads=inspect_row(img)
+              val,status,votes=decide(reads)
+              return dict(status=status,firstVisibleCandidate=val,votes=votes,reads=reads)
+
+
+          def inspect(im, pid, num):
+              im=ImageOps.autocontrast(im.convert("L"))
+              # Select the best nutrient anchor, not simply the first OCR match.
+              # A full phrase and plausible text height matter; any match is still tentative.
+              best=None
+              for mode in (11,6,3):
+                  words=[]
+                  for w in csv.DictReader(io.StringIO(ocr_first(im,mode,True)),delimiter="\t"):
+                      if w.get("level")!="5" or not w.get("text","").strip():continue
+                      try:
+                          x,y,width,height=(int(w[k]) for k in ("left","top","width","height"))
+                          conf=float(w["conf"])
+                      except (ValueError,TypeError,KeyError):continue
+                      if height<7 or width<1:continue
+                      words.append(dict(text=w["text"],x=x,y=y,w=width,h=height,confidence=conf))
+                  hit=anchor(words)
+                  if hit:
+                      strength,start,end=hit
+                      score=(strength,start["confidence"]+end["confidence"])
+                      if best is None or score>best[0]:best=(score,start,end)
+                      if strength==2 and start["confidence"]>=75 and end["confidence"]>=75:break
+              if best is None:return None
+              _,start,end=best
+              x,y,h=start["x"],start["y"],start["h"]
+              a=max(0,x-4*h)
+              table=im.crop((a,max(0,y-23*h),im.width,min(im.height,y+12*h)))
+              row=im.crop((a,max(0,y-h),im.width,min(im.height,y+2*h)))
+              factor=min(3,max(1,55/max(h,1)))
+              def scaled(i):
+                  return i.resize((round(i.width*factor),round(i.height*factor)),Image.Resampling.LANCZOS)
+              table,row=scaled(table),scaled(row)
+              tp=SRC/f"{pid}_{num}_tabla.png"
+              rp=SRC/f"{pid}_{num}_HC.png"
+              table.save(tp)
+              row.save(rp)
+              reads=[ocr_first(table,6),ocr_first(table,4),ocr_first(row,7),
+                     ocr_first(ImageOps.invert(row),7)]
+              # An uncropped view lets the reviewer recover a wrong or incomplete crop.
+              full=im.copy()
+              full.thumbnail((2600,2600),Image.Resampling.LANCZOS)
+              fp=f"{pid}_{num}_etiqueta_completa.jpg"
+              full.save(OUT/fp,"JPEG",quality=90,optimize=True)
+              return tp.name,rp.name,reads,fp
+
+
+          def norm(s):
+              return "".join(c for c in unicodedata.normalize("NFKD", s.lower())
+                             if not unicodedata.combining(c))
+
+          def ocr(im, psm, tsv=False, spaces=False):
+              with tempfile.TemporaryDirectory() as td:
+                  f=Path(td)/"im.png"
+                  im.save(f)
+                  cmd=["tesseract",str(f),"stdout","-l","eng","--psm",str(psm)]
+                  if spaces:
+                      cmd += ["-c","preserve_interword_spaces=1"]
+                  if tsv:
+                      cmd.append("tsv")
+                  return subprocess.run(cmd,check=True,env=ENV,capture_output=True,
+                                        text=True,timeout=45).stdout.strip()
+
+          def parse_rows(s, origin, partial=False):
+              # No guessing of missing decimals, digits, inequality signs or units.
+              pre=r'[\s:|.\-—_*"«=~]*'
+              num=r'(?P<op><\s*|>\s*)?(?P<num>(?:0|[1-9][0-9]{0,2})(?:[.,]\s*[0-9]{1,3})?)\s*g'
+              full=r'hidratos?\s*(?:de\s*)?c{1,2}arbono(?:\s*[/|]\s*carbohydrate)?'
+              for line in norm(s).splitlines():
+                  m=re.search(full+pre+num,line)
+                  typ="full"
+                  if not m and partial:
+                      m=re.search(r'hidratos?\s*de\b'+pre+num,line)
+                      typ="partial"
+                  if not m: continue
+                  n=Decimal(re.sub(r'\s','',m.group("num")).replace(",","."))
+                  if n>100: continue
+                  after=line[m.end():]
+                  quality="tentative" if typ=="partial" or (after and after[0].isalpha()) else "explicit"
+                  yield dict(grams=float(n),qualifier=(m.group("op") or "").strip(),
+                             reading=origin,quality=quality,raw=m.group(0))
+
+          def cell_ocr(im, pid, image_index):
+              # Locates an approximate numeric cell from word coordinates; a cropped
+              # value can be from the wrong column. Always remains a tentative candidate.
+              for mode in (6,11):
+                  words=[w for w in csv.DictReader(io.StringIO(ocr(im,mode,tsv=True)),
+                         delimiter="\t") if w.get("level")=="5" and w.get("text","").strip()]
+                  for w in words:
+                      for k in ("left","top","width","height"): w[k]=int(w[k])
+                  anchors=[]
+                  for w in words:
+                      s=norm(w["text"])
+                      if re.search(r'carb[o0]n[o0e]|carb[h]?ono',s):
+                          if re.search("hidrat",s) or any("hidrat" in norm(v["text"]) and
+                               v["left"]<=w["left"] and abs(v["top"]-w["top"])<im.height*.44
+                               for v in words):
+                              anchors.append(w)
+                      elif re.search("hidratos?",s):
+                          anchors.append(w)
+                  if not anchors: continue
+                  a=max(anchors,key=lambda v:("carb" in norm(v["text"]),v["left"]))
+                  x0=a["left"]+a["width"]
+                  yc=im.height*.51
+                  possible=[]
+                  for w in words:
+                      s=w["text"]
+                      if w["left"]<x0-6 or w["left"]>x0+im.width*.50: continue
+                      if abs(w["top"]+.5*w["height"]-yc)>im.height*.28: continue
+                      if len(s)<=14 and (re.search("[0-9]",s) or re.fullmatch(r'[OolILiAZQqg]{1,3}g',s)):
+                          possible.append(w)
+                  if not possible: continue
+                  first=min(possible,key=lambda w:w["left"])
+                  right=first["left"]+first["width"]
+                  for w in words:
+                      if right<=w["left"]<=right+im.height*.22 and abs(
+                          w["top"]+.5*w["height"]-(first["top"]+.5*first["height"]))<im.height*.3 and re.fullmatch(r'[gq9]',w["text"],re.I):
+                          right=w["left"]+w["width"]
+                  box=(max(0,first["left"]-round(im.height*.10)),round(im.height*.26),
+                       min(im.width,right+round(im.height*.13)),round(im.height*.77))
+                  if box[2]<=box[0] or box[3]<=box[1]: continue
+                  crop=im.crop(box)
+                  if ImageStat.Stat(crop).median[0]<127: crop=ImageOps.invert(crop)
+                  crop=ImageOps.autocontrast(crop)
+                  crop=crop.resize((max(1,round(crop.width*120/crop.height)),120),
+                                    Image.Resampling.LANCZOS)
+                  crop=ImageOps.expand(crop,border=22,fill=255)
+                  fn=f"{pid}_{image_index}_celda{mode}.png"
+                  crop.save(OUT/fn)
+                  s=ocr(crop,7)
+                  yield dict(mode=mode,anchor=a["text"],token=first["text"],rect=list(box),image=fn,text=s)
+
+          def parse_cell(s,origin):
+              m=re.fullmatch(r'\s*[|\[‘"~]*\s*(<|>)?\s*((?:0|[1-9][0-9]{0,2})(?:[,.][0-9]{1,3})?)\s*g\s*[|\]().!i]*\s*',s)
+              if m:
+                  n=Decimal(m[2].replace(",","."))
+                  if n<=100:
+                      yield dict(grams=float(n),qualifier=m[1] or "",reading=origin,
+                                 quality="tentative_cell",raw=s)
+
+          def path_for(name):
+              if not isinstance(name,str) or not re.fullmatch(r"[0-9]{1,15}_[0-9]+_(?:HC|tabla)\.png",name):
+                  raise ValueError("Nombre de imagen no admitido")
+              p=SRC/name
+              if not p.is_file(): raise FileNotFoundError(name)
+              return p
+
+          def process(r):
+              pid=str(r["productId"])
+              if not re.fullmatch(r"[0-9]{1,15}",pid): raise ValueError("ID incorrecto")
+              rec={k:r.get(k) for k in ("productId","name","officialName","officialEan","category","source","checkedAt","status","error")}
+              rec.update(hc100=None,portionWeight=None,portionHC=None,usableForCalculations=False,
+                         candidateValues=[],basisEvidence=list(r.get("basisEvidence",[])),evidence=[],reviewStatus="no_label")
+              for j,e in enumerate(r.get("evidence",[]),1):
+                  try:
+                      rp=path_for(e["rowImage"]); tp=path_for(e["tableImage"])
+                      with Image.open(rp) as original:
+                          if original.width*original.height>30000000: raise ValueError("Imagen demasiado grande")
+                          im=original.convert("L")
+                      with Image.open(tp) as original:
+                          if original.width*original.height>30000000: raise ValueError("Imagen demasiado grande")
+                          table=original.convert("L")
+                      ev={k:e.get(k) for k in ("imageUrl","sha256","tableImage","rowImage","fullImage")}
+                      ev["oldOCR"]=e.get("ocr",[])
+                      ev["rowReads"]={}
+                      ev["cells"]=[]
+                      rec["evidence"].append(ev)
+                      for source,key in ((tp,"tableImage"),(rp,"rowImage")):
+                          with Image.open(source) as picture:
+                              pic=picture.convert("L")
+                              if pic.width>3000:
+                                  pic=pic.resize((3000,round(pic.height*3000/pic.width)),Image.Resampling.LANCZOS)
+                              name=source.stem+".jpg"
+                              pic.save(OUT/name,"JPEG",quality=94,optimize=True)
+                              ev[key]=name
+                      for i,s in enumerate(ev["oldOCR"]):
+                          rec["candidateValues"].extend(parse_rows(s,f"{j}:old{i}"))
+                      small=im
+                      if im.height>220:
+                          small=im.resize((round(im.width*220/im.height),220))
+                      mid=small.crop((0,int(.30*small.height),small.width,int(.76*small.height)))
+                      for key, pic, psm in (("whole6",small,6),("whole11",small,11),
+                                            ("mid7",mid,7),("mid6",mid,6)):
+                          s=ocr(pic,psm,spaces=True)
+                          ev["rowReads"][key]=s
+                          rec["candidateValues"].extend(parse_rows(s,f"{j}:{key}",partial=True))
+                      for cell in cell_ocr(im,pid,j):
+                          ev["cells"].append(cell)
+                          rec["candidateValues"].extend(parse_cell(cell["text"],f"{j}:cell{cell['mode']}"))
+                      try:
+                          ev["firstCellAudit"]=audit_row(im)
+                      except Exception as exc:
+                          ev["firstCellAudit"]={"status":"error","firstVisibleCandidate":None,"votes":[],"error":type(exc).__name__+": "+str(exc)[:160]}
+                      # A header mention is evidence only; it is NOT linked to a number.
+                      # Keep original images in the new result for visual review.
+                      pass # visual evidence archived before OCR
+                      if table.width>2200:
+                          table=table.resize((2200,round(table.height*2200/table.width)))
+                      ev["headerOCR"]=ocr(table.crop((0,0,table.width,max(1,int(table.height*.60)))),11)
+                      rec["basisEvidence"]=sorted(set(rec["basisEvidence"]+
+                          [h.replace(" ","") for h in re.findall(r"(?<![0-9])100\s*(?:g|ml)\b",norm(ev["headerOCR"]))]))
+                  except Exception as exc:
+                      rec.setdefault("errors",[]).append(type(exc).__name__+": "+str(exc)[:200])
+              distinct={(x["qualifier"],x["grams"]) for x in rec["candidateValues"]}
+              rec["distinctCandidates"]=[dict(qualifier=q,grams=n) for q,n in sorted(distinct)]
+              extra={tuple(v) for ev in rec["evidence"] for v,n in ev.get("firstCellAudit",{}).get("votes",[])}
+              rec["firstCellCandidates"]=[dict(qualifier=q,grams=n) for q,n in sorted(extra)]
+              rec["firstCellReviewStatus"]=("not_available" if not extra else
+                  "no_previous_candidate" if not distinct else
+                  "different_or_multiple_readings" if extra!=distinct or len(extra)>1 else
+                  "same_candidate_unverified")
+              all_readings=distinct|extra
+              rec["possibleDecimalDisagreement"]=any(q==qq and n>0 and nn>0 and
+                  (abs(n*10-nn)<1e-8 or abs(nn*10-n)<1e-8) for q,n in all_readings for qq,nn in all_readings)
+              rec["basisLinkedToCandidate"]=False
+
+              if rec.get("errors"):
+                  rec["reviewStatus"]="incomplete_review"
+              elif len(distinct)>1:
+                  rec["reviewStatus"]="conflicting_candidates"
+              elif len(distinct)==1:
+                  rec["reviewStatus"]="candidate_pending_review"
+              elif rec["evidence"]:
+                  rec["reviewStatus"]="label_no_candidate"
+              print(pid,rec["reviewStatus"],flush=True)
+              return rec
+
+
+
+          def now():
+              return datetime.now(timezone.utc).isoformat()
+
+          def select_batches(cat):
+              if cat.get("schema")!="ada-mercadona-catalog-v1" or not isinstance(cat.get("products"),list):
+                  raise ValueError("Formato de catalogo incompatible")
+              groups={}
+              ids=set()
+              for p in cat["products"]:
+                  pid=str(p.get("productId",""))
+                  if not re.fullmatch(r"[0-9]{1,15}",pid) or pid in ids or not p.get("name"):
+                      raise ValueError("Referencia invalida o duplicada")
+                  ids.add(pid)
+                  if pid not in EXCLUDED:
+                      groups.setdefault(p.get("category","").split(" / ")[0],[]).append(p)
+              if len(ids)!=3069 or not EXCLUDED<=ids:
+                  raise ValueError("No corresponde al catalogo de prueba de ADA v18.5")
+              # Rotate categories so each batch includes several kinds of foods.
+              for group in groups.values():
+                  group.sort(key=lambda p:int(p["productId"]),reverse=True)
+              order=[]
+              while any(groups.values()):
+                  for k in sorted(groups):
+                      if groups[k]:
+                          order.append(groups[k].pop())
+              return [order[i:i+BATCH_SIZE] for i in range(0,len(order),BATCH_SIZE)]
+
+          def fetch_record(p,deadline):
+              pid=str(p["productId"])
+              rec={"productId":pid,"name":p["name"],"ean":p.get("ean",""),
+                   "category":p.get("category"),"source":BASE+pid+"/","checkedAt":now(),
+                   "status":"pending","hc100":None,"portionWeight":None,"portionHC":None,
+                   "usableForCalculations":False,"candidateValues":[],"basisEvidence":[],
+                   "evidence":[],"imageErrors":[]}
+              stop=None
+              try:
+                  d=json.loads(fetch(rec["source"],{"tienda.mercadona.es"},3000000))
+                  rec["officialName"]=d.get("display_name")
+                  rec["officialEan"]=d.get("ean","")
+                  if str(d.get("id"))!=pid or not rec["officialName"] or norm(rec["officialName"]).strip()!=norm(p["name"]).strip() or (rec["ean"] and rec["officialEan"] and str(rec["ean"])!=str(rec["officialEan"])):
+                      rec["status"]="identity_pending"
+                      return rec,None
+                  photos=d.get("photos",[])
+                  if not isinstance(photos,list):
+                      raise ValueError("Fotos no validas")
+                  photos=sorted((ph for ph in photos if isinstance(ph,dict)),key=lambda ph:str(ph.get("perspective"))!="9")
+                  for j,ph in enumerate(photos[:5],1):
+                      if time.monotonic()>=deadline:
+                          rec["status"]="incomplete_review"
+                          stop="Tiempo de prueba agotado."
+                          break
+                      url=ph.get("zoom") or ph.get("regular") or ""
+                      if not isinstance(url,str) or urlsplit(url).hostname!="prod-mercadona.imgix.net":
+                          continue
+                      try:
+                          raw=fetch(url,{"prod-mercadona.imgix.net"},25000000)
+                          with Image.open(io.BytesIO(raw)) as im:
+                              if im.width*im.height>20000000:
+                                  raise ValueError("Imagen demasiado grande")
+                              result=inspect(im,pid,j)
+                          if result:
+                              tp,rp,reads,fp=result
+                              rec["evidence"].append({"imageUrl":url,"sha256":hashlib.sha256(raw).hexdigest(),
+                                                      "tableImage":tp,"rowImage":rp,"fullImage":fp,"ocr":reads})
+                              rec["status"]="review_required"
+                              break
+                      except HTTPError as e:
+                          if e.code in (403,429):
+                              raise
+                          rec["imageErrors"].append({"photo":j,"error":"HTTP "+str(e.code)})
+                      except Exception as e:
+                          rec["imageErrors"].append({"photo":j,"error":type(e).__name__})
+                  if not rec["evidence"] and rec["status"]=="pending":
+                      rec["status"]="photo_error" if rec["imageErrors"] else "no_readable_label"
+              except HTTPError as exc:
+                  rec["status"]="source_error"
+                  rec["error"]="HTTP "+str(exc.code)
+                  if exc.code in (403,429):
+                      stop="Acceso limitado por el origen. Se interrumpe el lote sin reintentar."
+              except Exception as exc:
+                  rec["status"]="source_error"
+                  rec["error"]=type(exc).__name__
+              return rec,stop
+
+          def review_record(rec):
+              if not rec["evidence"]:
+                  status=rec["status"]
+                  return {**rec,"reviewStatus":{"no_readable_label":"no_label","identity_pending":"identity_pending",
+                                  "source_error":"source_error","photo_error":"photo_error",
+                                  "incomplete_review":"incomplete_review"}.get(status,"incomplete_review"),
+                          "distinctCandidates":[]}
+              result=process(rec)
+              result["imageErrors"]=rec["imageErrors"]
+              result["catalogueEan"]=rec["ean"]
+              return result
+
+          def main():
+              raw=CATALOG.read_bytes()
+              if hashlib.sha256(raw).hexdigest()!=EXPECTED_SHA:
+                  raise ValueError("Ha cambiado el catalogo congelado. No se puede mantener la numeracion de los lotes.")
+              cat=json.loads(raw)
+              batches=select_batches(cat)
+              lot=int(os.environ.get("ADA_BATCH","1"))
+              offset=int(os.environ.get("ADA_OFFSET","0"))
+              if not 1<=lot<=len(batches) or not 0<=offset<len(batches[lot-1]):
+                  raise ValueError("Lote o desplazamiento fuera de rango")
+              batch=batches[lot-1]
+              selected=batch[offset:]
+              report={"schema":"ada-mercadona-nutrition-batch-v1","readerVersion":"3-experimental","createdAt":now(),"catalogueSha256":EXPECTED_SHA,
+                      "catalogueFetchedAt":cat.get("fetchedAt"),"batch":lot,"batchCount":len(batches),
+                      "batchSize":len(batch),"offset":offset,"plannedIds":[str(p["productId"]) for p in batch],
+                      "records":[],"stopped":None}
+              path=OUT/"mercadona-nutricion-lote.json"
+              def save():
+                  tmp=path.with_suffix(".tmp")
+                  tmp.write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding="utf-8")
+                  tmp.replace(path)
+              save()
+              # Reserve time for final artifact. Sequential requests, no proxy, no bypass.
+              deadline=time.monotonic()+65*60
+              for i,p in enumerate(selected,offset+1):
+                  if time.monotonic()>=deadline:
+                      report["stopped"]="Tiempo de prueba agotado. Se conserva el avance."
+                      break
+                  print(f"Lote {lot}: {i}/{len(batch)} - ID {p['productId']}",flush=True)
+                  rec,stop=fetch_record(p,deadline)
+                  result=review_record(rec)
+                  assert result["hc100"] is None and result["portionWeight"] is None and result["portionHC"] is None and result["usableForCalculations"] is False
+                  report["records"].append(result)
+                  if stop:
+                      report["stopped"]=stop
+                  save()
+                  for f in SRC.iterdir():
+                      if f.is_file(): f.unlink()
+                  if stop:
+                      break
+              save()
+              records=report["records"]
+              status=lambda s:sum(r["reviewStatus"]==s for r in records)
+              processed=offset+len(records)
+              summary=("# ADA - Lectura nutricional por lotes\n\n"
+                       f"Lote: **{lot} / {len(batches)}**\n\n"
+                       f"Referencias procesadas en esta ejecucion: **{len(records)} / {len(selected)}**\n\n"
+                       f"Posiciones registradas del lote: **{processed} / {len(batch)}** (incluye incidencias)\n\n"
+                       f"Con imagen de etiqueta localizada: **{sum(bool(r['evidence']) for r in records)}**\n\n"
+                       f"Una cifra candidata, no verificada: **{status('candidate_pending_review')}**\n\n"
+                       f"Cifras contradictorias: **{status('conflicting_candidates')}**\n\n"
+                       f"Etiqueta sin cifra: **{status('label_no_candidate')}**\n\n"
+                       f"Sin etiqueta localizada: **{status('no_label')}**\n\n"
+                       f"Identidad pendiente: **{status('identity_pending')}**\n\n"
+                       f"Incidencias de consulta, imagen o lectura: **{status('source_error')+status('photo_error')+status('incomplete_review')}**\n\n"
+                       f"Lectura adicional con candidato sin cifra previa: **{sum(r.get('firstCellReviewStatus')=='no_previous_candidate' for r in records)}**\n\n"
+                       f"Lectura adicional diferente o multiple: **{sum(r.get('firstCellReviewStatus')=='different_or_multiple_readings' for r in records)}**\n\n"
+                       f"Posible discrepancia decimal (factor 10): **{sum(bool(r.get('possibleDecimalDisagreement')) for r in records)}**\n\n"
+                       "Las columnas se mantienen como evidencia; no se atribuye automaticamente la primera cifra a 100 g/ml.\n\n"
+                       "**Todos los valores quedan pendientes de comprobacion. Ninguno se copia a ADA ni se habilita para calculos.**\n\n")
+              if report["stopped"]:
+                  summary+=report["stopped"]+"\n"
+              if processed<len(batch):
+                  summary+=f"\nPrimer indice siguiente (0-based): {processed}. Conservar este informe. No continuar si el origen limita el acceso.\n"
+              print(summary)
+              if os.environ.get("GITHUB_STEP_SUMMARY"):
+                  with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:f.write(summary)
+
+          if __name__=="__main__":
+              main()
+          PY
+      - name: Guardar informe y fotografias de consulta
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ADA-Mercadona-V3-lote-${{ github.run_id }}
+          path: nutrition-batch/
+          if-no-files-found: warn
